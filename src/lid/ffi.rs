@@ -27,11 +27,24 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::lid::{Mode, Model};
+use crate::lid::{Mode, Model, SpeechRanges};
 
 pub struct Handle {
     model: Model,
     names: Vec<Vec<u8>>, // NUL-terminated language codes
+}
+
+pub struct SpeechScan {
+    vad: &'static crate::Vad,
+    state: crate::VadState,
+    ranges: SpeechRanges,
+    finished: bool,
+}
+
+#[repr(C)]
+pub struct SpeechRange {
+    start: usize,
+    end: usize,
 }
 
 #[unsafe(no_mangle)]
@@ -153,6 +166,55 @@ pub unsafe extern "C" fn tinylid_speech(h: *const Handle, audio: *const f32, n: 
         at += e - s;
     }
     at as i64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_speech_scan_new(h: *const Handle) -> *mut SpeechScan {
+    // SAFETY: the model and its VAD outlive the scan.
+    let Some(vad) = (unsafe { h.as_ref() }).and_then(|h| h.model.vad.as_ref()) else {
+        return core::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(SpeechScan {
+        vad, state: crate::VadState::new(), ranges: SpeechRanges::default(), finished: false,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_speech_scan_push(
+    scan: *mut SpeechScan, audio: *const f32, n: usize, out: *mut SpeechRange,
+) -> i32 {
+    // SAFETY: scan is null or came from tinylid_speech_scan_new.
+    let Some(scan) = (unsafe { scan.as_mut() }) else { return -1 };
+    let chunk = crate::vad::CHUNK;
+    if out.is_null() || scan.finished || n > chunk || scan.ranges.pos.checked_add(n).is_none() {
+        return -1;
+    }
+    let range = if n == chunk {
+        if audio.is_null() {
+            return -1;
+        }
+        // SAFETY: audio points to n samples for a full block.
+        let p = scan.vad.chunk(&mut scan.state, unsafe { core::slice::from_raw_parts(audio, n) });
+        scan.ranges.push(p)
+    } else {
+        scan.finished = true;
+        scan.ranges.finish(n)
+    };
+    if let Some((start, end)) = range {
+        // SAFETY: out points to a writable SpeechRange.
+        unsafe { out.write(SpeechRange { start, end }) };
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_speech_scan_free(scan: *mut SpeechScan) {
+    if !scan.is_null() {
+        // SAFETY: scan came from tinylid_speech_scan_new.
+        drop(unsafe { Box::from_raw(scan) });
+    }
 }
 
 #[unsafe(no_mangle)]

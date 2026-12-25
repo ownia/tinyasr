@@ -176,6 +176,13 @@ enum Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    #[cfg(feature = "std")]
+    fn open(path: &std::path::Path) -> R<Cursor<'static>> {
+        let file = std::fs::File::open(path).map_err(|_| "model file: cannot open")?;
+        let len = file.metadata().map_err(|_| "model file: cannot stat")?.len();
+        Ok(Cursor::File(std::io::BufReader::with_capacity(64 * 1024, file), 0, len))
+    }
+
     fn pos(&self) -> u64 {
         match self {
             Cursor::Bytes(_, p) => *p as u64,
@@ -268,24 +275,14 @@ impl<'a> Cursor<'a> {
     }
 }
 
-impl<'a> Tensors<'a> {
-    /// The `.tzf` file written by `export_tzf.py` (TZF1: f32) or `export_tzf2.py` (TZF2: integer weights; TZF3: as
-    /// TZF2 plus text settings after the integer ones). Every size is checked against the file, so a corrupted file is
-    /// an error here, never a crash.
-    #[cold]
-    pub fn parse(b: &'a [u8]) -> R<Tensors<'a>> {
-        Self::parse_cursor(Cursor::Bytes(b, 0))
-    }
+struct TzfHeader {
+    v2: bool,
+    cfg: BTreeMap<String, i32>,
+    text: BTreeMap<String, String>,
+}
 
-    #[cfg(feature = "std")]
-    #[cold]
-    pub fn parse_file(file: std::fs::File) -> R<Tensors<'static>> {
-        let len = file.metadata().map_err(|_| "model file: cannot stat")?.len();
-        Tensors::parse_cursor(Cursor::File(std::io::BufReader::with_capacity(64 * 1024, file), 0, len))
-    }
-
-    #[cold]
-    fn parse_cursor(mut r: Cursor<'a>) -> R<Tensors<'a>> {
+impl TzfHeader {
+    fn parse(r: &mut Cursor<'_>) -> R<Self> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         let (v2, v3) = match &magic {
@@ -313,6 +310,27 @@ impl<'a> Tensors<'a> {
                 text.insert(k, r.str()?);
             }
         }
+        Ok(Self { v2, cfg, text })
+    }
+}
+
+fn setting(cfg: &BTreeMap<String, i32>, k: &str, lo: usize, hi: usize) -> R<usize> {
+    let v = *cfg.get(k).ok_or(SETTING)?;
+    usize::try_from(v).ok().filter(|v| (lo..=hi).contains(v)).ok_or(SETTING)
+}
+
+impl<'a> Tensors<'a> {
+    /// The `.tzf` file written by `export_tzf.py` (TZF1: f32) or `export_tzf2.py` (TZF2: integer weights; TZF3: as
+    /// TZF2 plus text settings after the integer ones). Every size is checked against the file, so a corrupted file is
+    /// an error here, never a crash.
+    #[cold]
+    pub fn parse(b: &'a [u8]) -> R<Tensors<'a>> {
+        Self::parse_cursor(Cursor::Bytes(b, 0))
+    }
+
+    #[cold]
+    fn parse_cursor(mut r: Cursor<'a>) -> R<Tensors<'a>> {
+        let TzfHeader { v2, cfg, text } = TzfHeader::parse(&mut r)?;
         let mut t = BTreeMap::new();
         for _ in 0..r.u32()? {
             let k = r.str()?;
@@ -353,8 +371,7 @@ impl<'a> Tensors<'a> {
 
     /// A setting, which must lie in lo..=hi.
     pub(crate) fn c(&self, k: &str, lo: usize, hi: usize) -> R<usize> {
-        let v = *self.cfg.get(k).ok_or(SETTING)?;
-        usize::try_from(v).ok().filter(|v| (lo..=hi).contains(v)).ok_or(SETTING)
+        setting(&self.cfg, k, lo, hi)
     }
 
     fn get(&mut self, k: &str) -> R<(Vec<usize>, Vec<f32>)> {
@@ -1393,10 +1410,10 @@ impl LangInfo {
 
 /// The languages of a TZF1/TZF2 file (library version 2): "lang.K" = index into the codes of that version (files from
 /// en-ru-uz on), older files by their count; the writing rules of those models.
-fn legacy_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
+fn legacy_langs(cfg: &BTreeMap<String, i32>, n: usize) -> R<Vec<LangInfo>> {
     const V2: [&str; 9] = ["en", "ru", "uk", "es", "it", "pt", "uz", "fa", "km"];
-    let codes: Vec<&str> = if w.cfg.contains_key("lang.0") {
-        (0..n).map(|k| w.c(&crate::compat::cat_idx("lang.", k, ""), 0, V2.len() - 1).map(|i| V2[i])).collect::<R<_>>()?
+    let codes: Vec<&str> = if cfg.contains_key("lang.0") {
+        (0..n).map(|k| setting(cfg, &crate::compat::cat_idx("lang.", k, ""), 0, V2.len() - 1).map(|i| V2[i])).collect::<R<_>>()?
     } else {
         match n {
             3 => vec!["en", "ru", "uk"],
@@ -1420,34 +1437,45 @@ fn legacy_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
 
 /// The languages of a TZF3 file: every rule from its text settings.
 #[cold]
-fn file_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
-    let one = |k: usize, key: &str| w.text.get(&crate::compat::cat2(&crate::compat::cat_idx("lang.", k, "."), key)).and_then(|s| s.chars().next());
+fn file_langs(cfg: &BTreeMap<String, i32>, text: &BTreeMap<String, String>, n: usize) -> R<Vec<LangInfo>> {
+    let one = |k: usize, key: &str| text.get(&crate::compat::cat2(&crate::compat::cat_idx("lang.", k, "."), key)).and_then(|s| s.chars().next());
     (0..n)
         .map(|k| {
-            let code = w.text.get(&crate::compat::cat_idx("lang.", k, "")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
+            let code = text.get(&crate::compat::cat_idx("lang.", k, "")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
             let mut l = LangInfo::new(code);
             l.full_stop = one(k, "full_stop").unwrap_or('.');
-            l.quotes = w.text.get(&crate::compat::cat_idx("lang.", k, ".quotes")).and_then(|q| {
+            l.quotes = text.get(&crate::compat::cat_idx("lang.", k, ".quotes")).and_then(|q| {
                 let mut c = q.chars();
                 Some((c.next()?, c.next()?))
             });
-            l.own = w.text.get(&crate::compat::cat_idx("lang.", k, ".own")).cloned().unwrap_or_default();
+            l.own = text.get(&crate::compat::cat_idx("lang.", k, ".own")).cloned().unwrap_or_default();
             // Khmer files (en-km) set only the TZF3 syllable flag; a TZF6 file names its units
-            if w.cfg.get(&crate::compat::cat_idx("lang.", k, ".syllables")).is_some_and(|&v| v != 0) {
+            if cfg.get(&crate::compat::cat_idx("lang.", k, ".syllables")).is_some_and(|&v| v != 0) {
                 l.units = Units::Khmer;
             }
-            match w.text.get(&crate::compat::cat_idx("lang.", k, ".units")).map(String::as_str) {
+            match text.get(&crate::compat::cat_idx("lang.", k, ".units")).map(String::as_str) {
                 Some("char") => l.units = Units::Char,
                 Some("khmer") => l.units = Units::Khmer,
                 Some("word") => l.units = Units::Word,
                 Some(_) => return Err("model file: unknown lang.K.units"),
                 None => {}
             }
-            l.ends = w.text.get(&crate::compat::cat_idx("lang.", k, ".ends")).cloned().unwrap_or_default();
-            l.trim = w.text.get(&crate::compat::cat_idx("lang.", k, ".trim")).cloned().unwrap_or_default();
+            l.ends = text.get(&crate::compat::cat_idx("lang.", k, ".ends")).cloned().unwrap_or_default();
+            l.trim = text.get(&crate::compat::cat_idx("lang.", k, ".trim")).cloned().unwrap_or_default();
             Ok(l)
         })
         .collect()
+}
+
+fn model_langs(cfg: &BTreeMap<String, i32>, text: &BTreeMap<String, String>) -> R<Vec<LangInfo>> {
+    let n = setting(cfg, "n_langs", 1, 256)?;
+    if text.is_empty() { legacy_langs(cfg, n) } else { file_langs(cfg, text, n) }
+}
+
+#[cfg(all(feature = "std", feature = "c-api"))]
+pub(crate) fn file_language_codes(path: &std::path::Path) -> R<Vec<String>> {
+    let header = TzfHeader::parse(&mut Cursor::open(path)?)?;
+    Ok(model_langs(&header.cfg, &header.text)?.into_iter().map(|l| l.code).collect())
 }
 
 impl Model {
@@ -1479,8 +1507,7 @@ impl Model {
     #[cfg(feature = "std")]
     #[cold]
     pub fn from_file(path: &std::path::Path) -> Result<Model, &'static str> {
-        let file = std::fs::File::open(path).map_err(|_| "model file: cannot open")?;
-        Self::from_tensors(Tensors::parse_file(file)?)
+        Self::from_tensors(Tensors::parse_cursor(Cursor::open(path)?)?)
     }
 
     #[cold]
@@ -1619,8 +1646,8 @@ impl Model {
             (Some(embed), stacks, out_down, None, d0, enc_dim, pos_dim)
         };
         // the languages: the file's own codes and rules (TZF3), or those of the version 2 codes
-        let n = w.c("n_langs", 1, 256)?;
-        let langs = if w.text.is_empty() { legacy_langs(&w, n)? } else { file_langs(&w, n)? };
+        let langs = model_langs(&w.cfg, &w.text)?;
+        let n = langs.len();
         let le = w.get("lang_embed.weight")?.1;
         if le.len() < n * d0 {
             return Err(SHAPE);
@@ -2720,6 +2747,30 @@ mod tests {
         pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
     }
 
+    fn push_tzf_str(b: &mut Vec<u8>, s: &str) {
+        b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn language_codes_from_header_without_tensors() {
+        let mut bytes = b"TZF7".to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        push_tzf_str(&mut bytes, "n_langs");
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        push_tzf_str(&mut bytes, "lang.0");
+        push_tzf_str(&mut bytes, "uz-Latn");
+        push_tzf_str(&mut bytes, "lang.1");
+        push_tzf_str(&mut bytes, "uz-Cyrl");
+        let header = TzfHeader::parse(&mut Cursor::Bytes(&bytes, 0)).unwrap();
+        let langs = model_langs(&header.cfg, &header.text).unwrap();
+        assert_eq!(langs.iter().map(|l| l.code.as_str()).collect::<Vec<_>>(), ["uz-Latn", "uz-Cyrl"]);
+
+        bytes.pop();
+        assert!(TzfHeader::parse(&mut Cursor::Bytes(&bytes, 0)).is_err());
+    }
+
     #[test]
     fn vad_thresholds_parse() {
         assert_eq!(vad_thresholds(&map(&[])), Ok((0.5, 0.35)));
@@ -2740,10 +2791,6 @@ mod tests {
         assert!(Model::from_bytes(b"NOT_A_TZF_FILE_AT_ALL").is_err());
         // Crafted TZF7 with arch=1 (Zapformer) and bad/missing settings (must return Err, never panic!)
         let mut bad = b"TZF7".to_vec();
-        let push_str = |b: &mut Vec<u8>, s: &str| {
-            b.extend_from_slice(&(s.len() as u16).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
-        };
         // cfg: arch=1, left_context=128, chunk=16, context=6, dec_conv2_k=-1, output_downsampling_factor=0, n_stacks=1
         bad.extend_from_slice(&7u32.to_le_bytes());
         for (k, v) in [
@@ -2755,7 +2802,7 @@ mod tests {
             ("output_downsampling_factor", 0),
             ("n_stacks", 1),
         ] {
-            push_str(&mut bad, k);
+            push_tzf_str(&mut bad, k);
             bad.extend_from_slice(&v.to_le_bytes());
         }
         bad.extend_from_slice(&0u32.to_le_bytes()); // text

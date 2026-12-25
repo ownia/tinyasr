@@ -27,6 +27,63 @@ cargo build --release --features c-api
 # include headers are at include/tinyasr.h and include/tinylid.h (language identification)
 ```
 
+### C++ WAV transcription example (Linux)
+
+After building the native library above, build [the example](examples/asr.cpp) with CMake from the repository root:
+
+```bash
+cmake -S examples -B target/cpp-example -DCMAKE_BUILD_TYPE=Release
+cmake --build target/cpp-example
+```
+
+If the static library is elsewhere, configure with `-DTINYASR_LIBRARY=/path/to/libtinyasr.a`.
+
+Unpack the ASR models you want to use, plus the VAD and language detector, then pass the WAV and the models directory:
+
+```bash
+gzip -dk models/en-es-it-pt.tzf.gz models/fr-de.tzf.gz \
+  models/silero_vad.onnx.gz models/tinylid.bin.gz
+./target/cpp-example/tinyasr-example input.wav models/
+```
+
+The example reads the language codes from the directory's uncompressed `.tzf` headers. Using speech in the first
+60 seconds, tinylid picks among those languages. The example loads only the matching ASR model and reports the
+language and model to stderr. If multiple files support the same code, the first by filename is used.
+`silero_vad.onnx` and `tinylid.bin` are expected in the same directory by default.
+
+To select a specific model, pass its `.tzf` path instead of the directory. Pass `--lang en` before the WAV path
+to select English without language detection, or `--vad /path/to/silero_vad.onnx` to override the VAD path.
+In auto and turn modes, `tinylid.bin` is loaded from the VAD file's directory. The transcript is printed as
+plain text to stdout; pass `--json` before the WAV path for timestamped words as JSON arrays instead.
+
+Use `--thread 4` before the WAV path to give ASR and tinylid up to four threads each, including the calling thread.
+The default is `1`, and the maximum is the hardware thread count reported by the system. This also works with
+`--turns`, which still processes turns sequentially.
+
+For recordings with separate Mandarin and English turns, unpack `zh.tzf.gz` as well and run:
+
+```bash
+./target/cpp-example/tinyasr-example --turns --languages zh-Hans,en input.wav models/
+```
+
+`--turns` cuts at pauses found by Silero VAD and runs tinylid on each speech segment to select its language and
+ASR model. Without `--languages`, it considers all languages in the supplied model file or directory. It reports
+each turn's time and language to stderr and prints each turn's transcript on its own line. With `--json`, word
+times are relative to the original recording. This mode does not separate overlapping voices or detect language
+switches without a pause.
+
+The profiling summary goes to stderr and shows the thread limit per model, audio duration, model selection
+(including language detection when enabled), model load, transcription, and total wall time. Turn mode also
+reports time spent finding speech segments. The real-time factor (RTF) is transcription wall time divided by the
+full audio duration, excluding segmentation, model selection, and loading. An RTF below 1 means faster than real
+time.
+
+Input must be a 16 kHz mono 16-bit PCM WAV. To convert a recording if needed:
+
+```bash
+ffmpeg -i input.wav -ac 1 -ar 16000 -c:a pcm_s16le input-16k.wav
+```
+
 ### Models
 
 **Full Benchmark**: https://dkaraush.github.io/tinyasr/benchmark.html

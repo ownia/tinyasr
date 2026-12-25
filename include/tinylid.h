@@ -87,6 +87,18 @@ int32_t tinylid_set_vad(TinylidModel *m, const uint8_t *vad, size_t len);
    NULL pointer). ~1.3 ms per second of audio on a phone's big core, on the calling thread. */
 int64_t tinylid_speech(const TinylidModel *m, const float *audio, size_t n, float *out);
 
+/* Scan a recording for the same padded speech ranges as tinylid_speech, without buffering the recording.
+   The model must have VAD attached and keep it until after the scan is freed. */
+#define TINYLID_VAD_CHUNK_SAMPLES 512
+typedef struct TinylidSpeechScan TinylidSpeechScan;
+typedef struct { size_t start, end; } tinylid_speech_range; /* [start, end), in samples */
+TinylidSpeechScan *tinylid_speech_scan_new(const TinylidModel *m); /* NULL if m is NULL or has no VAD */
+/* Push TINYLID_VAD_CHUNK_SAMPLES mono 16 kHz samples at a time. A final shorter block (including n=0)
+   finishes the scan and sets the total length for padding; its samples are not read and audio may be NULL.
+   Returns 1 with a ready range in out, 0 with no range, or -1 on invalid arguments or after finishing. */
+int32_t tinylid_speech_scan_push(TinylidSpeechScan *scan, const float *audio, size_t n, tinylid_speech_range *out);
+void tinylid_speech_scan_free(TinylidSpeechScan *scan);
+
 /* Whisper/Ear log-mel input of the first 30 s: out must hold 80 * 3000 floats (mel-major). */
 int32_t tinylid_log_mel(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
                         float *out);

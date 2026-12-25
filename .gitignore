@@ -1,3 +1,15 @@
 target/
-examples/
+/examples/*
+!/examples/asr.cpp
+!/examples/CMakeLists.txt
 Cargo.lock
+
+# Unpacked model archives
+/models/*.tzf
+/models/silero_vad.onnx
+/models/tinylid.bin
+/models/tinypar.tpar
+
+# Local recordings from the README example
+/input.wav
+/input-16k.wav

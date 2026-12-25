@@ -1,4 +1,4 @@
-//! C ABI (include/tinyasr.h). Results are JSON text owned by the object they came from, valid until the next call
+//! C ABI (include/tinyasr.h). Results are UTF-8 text owned by the object they came from, valid until the next call
 //! on it.
 #![allow(unsafe_code)]
 
@@ -19,6 +19,7 @@ pub struct CFile {
     m: &'static Models,
     f: Transcription<'static>,
     out: Vec<u8>,
+    text_needs_space: bool,
 }
 
 /// # Safety: p is null or points to n bytes.
@@ -85,13 +86,13 @@ fn push_u64(o: &mut String, mut n: u64) {
     }
 }
 
-fn push_fixed(o: &mut String, v: f32, dp: u32) {
+fn push_fixed(o: &mut String, v: f64, dp: u32) {
     if !v.is_finite() {
         o.push_str(if dp == 3 { "0.000" } else { "0.00" });
         return;
     }
     let scale = if dp == 3 { 1000.0f64 } else { 100.0f64 };
-    let mut n = v as f64 * scale;
+    let mut n = v * scale;
     if n < 0.0 {
         o.push('-');
         n = -n;
@@ -131,7 +132,7 @@ fn esc(s: &str, o: &mut String) {
     o.push('"');
 }
 
-fn words(ws: &[Word], o: &mut String) {
+fn words(ws: &[Word], offset: f64, o: &mut String) {
     o.push('[');
     for (i, w) in ws.iter().enumerate() {
         if i > 0 {
@@ -140,12 +141,37 @@ fn words(ws: &[Word], o: &mut String) {
         o.push_str("{\"text\":");
         esc(&w.text, o);
         o.push_str(",\"start\":");
-        push_fixed(o, w.start, 2);
+        push_fixed(o, f64::from(w.start) + offset, 2);
         o.push_str(",\"end\":");
-        push_fixed(o, w.end, 2);
+        push_fixed(o, f64::from(w.end) + offset, 2);
         o.push_str(if w.join { ",\"join\":true}" } else { "}" });
     }
     o.push(']');
+}
+
+fn plain_words(ws: &[Word], mut needs_space: bool, out: &mut String) -> bool {
+    for w in ws.iter().filter(|w| !w.text.is_empty()) {
+        if needs_space && !w.join && !w.text.starts_with('\n') {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+        needs_space = !w.text.ends_with('\n');
+    }
+    needs_space
+}
+
+impl CFile {
+    fn next_output(&mut self, json_offset: Option<f64>) -> *const c_char {
+        let Some(ws) = self.f.next() else { return core::ptr::null() };
+        let mut out = String::new();
+        self.text_needs_space = if let Some(offset) = json_offset {
+            words(&ws, offset, &mut out);
+            ws.iter().rfind(|w| !w.text.is_empty()).map_or(self.text_needs_space, |w| !w.text.ends_with('\n'))
+        } else {
+            plain_words(&ws, self.text_needs_space, &mut out)
+        };
+        put(&mut self.out, &out)
+    }
 }
 
 /// Events as a JSON array: {"type": "commit", "words": [...]}, {"type": "partial", "open": [...], "tail": [...]},
@@ -160,26 +186,26 @@ pub fn events_json(ev: &[Event]) -> String {
         match e {
             Event::Commit(w) => {
                 o.push_str("{\"type\":\"commit\",\"words\":");
-                words(w, &mut o);
+                words(w, 0.0, &mut o);
                 o.push('}');
             }
             Event::Replace(w) => {
                 o.push_str("{\"type\":\"replace\",\"words\":");
-                words(w, &mut o);
+                words(w, 0.0, &mut o);
                 o.push('}');
             }
             Event::Partial { open, tail } => {
                 o.push_str("{\"type\":\"partial\",\"open\":");
-                words(open, &mut o);
+                words(open, 0.0, &mut o);
                 o.push_str(",\"tail\":");
-                words(tail, &mut o);
+                words(tail, 0.0, &mut o);
                 o.push('}');
             }
             Event::Eou { at, p } => {
                 o.push_str("{\"type\":\"eou\",\"at\":");
-                push_fixed(&mut o, *at, 2);
+                push_fixed(&mut o, f64::from(*at), 2);
                 o.push_str(",\"p\":");
-                push_fixed(&mut o, *p, 3);
+                push_fixed(&mut o, f64::from(*p), 3);
                 o.push('}');
             }
         }
@@ -254,6 +280,48 @@ pub unsafe extern "C" fn tinyasr_load_file(
             // SAFETY: err is null or has err_len bytes.
             unsafe { put_err(e, err, err_len) };
             core::ptr::null_mut()
+        }
+    }
+}
+
+/// Read a .tzf header's language codes as a comma-separated list, without loading the model weights.
+#[cfg(feature = "std")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_model_langs_file(
+    asr_path: *const c_char,
+    out: *mut c_char,
+    out_len: usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> usize {
+    let r = (|| {
+        // SAFETY: asr_path is null or a NUL-terminated path.
+        let asr = unsafe { text(asr_path) };
+        if asr.is_empty() {
+            return Err("no recognizer model");
+        }
+        let codes = crate::model::file_language_codes(std::path::Path::new(asr))?;
+        if codes.iter().any(|code| code.contains([',', '\0'])) {
+            return Err("model file: invalid language code");
+        }
+        Ok(codes.join(","))
+    })();
+    match r {
+        Ok(codes) => {
+            let required = codes.len() + 1;
+            if !out.is_null() && out_len >= required {
+                // SAFETY: out has out_len bytes; the size check above leaves room for the terminator.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(codes.as_ptr(), out.cast::<u8>(), codes.len());
+                    *out.add(codes.len()) = 0;
+                }
+            }
+            required
+        }
+        Err(e) => {
+            // SAFETY: err is null or has err_len bytes.
+            unsafe { put_err(e, err, err_len) };
+            0
         }
     }
 }
@@ -505,7 +573,7 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, lang: *const c_char,
     let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
     // SAFETY: lang is null or NUL-terminated; err is null or has err_len bytes.
     match Transcription::new(m, unsafe { text(lang) }, beam) {
-        Ok(f) => Box::into_raw(Box::new(CFile { m, f, out: Vec::new() })),
+        Ok(f) => Box::into_raw(Box::new(CFile { m, f, out: Vec::new(), text_needs_space: false })),
         Err(e) => {
             unsafe { put_err(&e, err, err_len) };
             core::ptr::null_mut()
@@ -563,17 +631,22 @@ pub unsafe extern "C" fn tinyasr_file_lang(f: *const CFile) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_next(f: *mut CFile) -> *const c_char {
     // SAFETY: f is null or came from tinyasr_file_new.
-    let Some(f) = (unsafe { f.as_mut() }) else {
-        return core::ptr::null();
-    };
-    match f.f.next() {
-        Some(ws) => {
-            let mut o = String::new();
-            words(&ws, &mut o);
-            put(&mut f.out, &o)
-        }
-        None => core::ptr::null(),
-    }
+    unsafe { tinyasr_file_next_at(f, 0) }
+}
+
+/// Like `tinyasr_file_next`, with timestamps shifted by `offset_samples` on the original 16 kHz timeline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_next_at(f: *mut CFile, offset_samples: usize) -> *const c_char {
+    // SAFETY: f is null or came from tinyasr_file_new.
+    let offset = offset_samples as f64 / f64::from(crate::SAMPLE_RATE);
+    unsafe { f.as_mut() }.map_or(core::ptr::null(), |f| f.next_output(Some(offset)))
+}
+
+/// Like `tinyasr_file_next`, but returns UTF-8 text; concatenate pieces as returned, without adding separators.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_next_text(f: *mut CFile) -> *const c_char {
+    // SAFETY: f is null or came from tinyasr_file_new.
+    unsafe { f.as_mut() }.map_or(core::ptr::null(), |f| f.next_output(None))
 }
 
 /// How far the file is recognized (0..1 of audio pushed so far); -1 for null.
@@ -617,5 +690,23 @@ mod tests {
             got,
             r#"[{"type":"commit","words":[{"text":"hi\u0009\"\\\n","start":0.00,"end":1.24,"join":true}]},{"type":"eou","at":12.34,"p":0.988}]"#
         );
+    }
+
+    #[test]
+    fn plain_text_preserves_spacing_and_punctuation() {
+        let word = |text: &str, join| Word { text: text.into(), start: 0.0, end: 0.0, join };
+        let mut out = String::new();
+        let needs_space = plain_words(&[word("One", false), word("word.", false)], false, &mut out);
+        let needs_space = plain_words(&[word("Another", false), word("sentence", false)], needs_space, &mut out);
+        let needs_space = plain_words(&[word("!", true), word("\n\n", true), word("", false)], needs_space, &mut out);
+        plain_words(&[word("Next paragraph.", false)], needs_space, &mut out);
+        assert_eq!(out, "One word. Another sentence!\n\nNext paragraph.");
+    }
+
+    #[test]
+    fn json_words_use_the_original_timeline() {
+        let mut out = String::new();
+        words(&[Word { text: "Hello.".into(), start: 0.4, end: 0.75, join: false }], 12.25, &mut out);
+        assert_eq!(out, r#"[{"text":"Hello.","start":12.65,"end":13.00}]"#);
     }
 }

@@ -13,7 +13,7 @@
  *
  * Audio: mono float, 16 kHz, [-1, 1]. Not thread-safe per object; models can serve several sessions (each call runs
  * on the caller's thread, or on more: see tinyasr_set_threads).
- * Returned strings are UTF-8 JSON owned by the object, valid until its next call.
+ * Returned transcription strings are UTF-8, owned by the object and valid until its next call.
  * Model files are checked when loaded: a corrupted file, or one for another version, makes tinyasr_load return NULL
  * with the reason; it never crashes. Every function accepts NULL for its object and then does nothing: it returns
  * NULL (pointers), 0 (tinyasr_chunk_ms) or -1 (tinyasr_file_progress). So a failed load needs no special path. */
@@ -46,6 +46,10 @@ tinyasr_models *tinyasr_load(const uint8_t *asr, size_t asr_len, const uint8_t *
 /* Same as tinyasr_load, reading directly from disk paths (std builds): streams the .tzf one tensor at a time so the
  * raw file buffer is never held in RAM alongside the packed model. */
 tinyasr_models *tinyasr_load_file(const char *asr_path, const char *vad_path, char *err, size_t err_len);
+/* Language codes from an uncompressed .tzf header, without loading its weights (std builds). Returns the bytes
+ * needed for a NUL-terminated, comma-separated list (including the NUL). Writes it only if out is non-NULL and
+ * out_len is large enough; pass NULL to query the size. Returns 0 on failure, with the reason in err. */
+size_t tinyasr_model_langs_file(const char *asr_path, char *out, size_t out_len, char *err, size_t err_len);
 /* Optional paragraph / line-break model (.tpar, uncompressed, copied). Call after tinyasr_load while no session or
  * file is running; NULL disables paragraphing. When loaded, both live sessions and file transcriptions insert "\n" or
  * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
@@ -164,6 +168,11 @@ void tinyasr_file_push(tinyasr_file *f, const float *pcm, size_t n);
 void tinyasr_file_finish(tinyasr_file *f);
 const char *tinyasr_file_lang(const tinyasr_file *f);
 const char *tinyasr_file_next(tinyasr_file *f);
+/* Same as tinyasr_file_next, adding offset_samples / 16000 seconds to the returned word times. */
+const char *tinyasr_file_next_at(tinyasr_file *f, size_t offset_samples);
+/* Same iterator as tinyasr_file_next, but returns plain UTF-8 text instead of JSON. Concatenate the returned
+ * strings without adding separators to get the transcript. NULL has the same meaning as in tinyasr_file_next. */
+const char *tinyasr_file_next_text(tinyasr_file *f);
 float tinyasr_file_progress(const tinyasr_file *f); /* 0..1 of audio pushed so far; -1 for NULL */
 float tinyasr_file_position(const tinyasr_file *f); /* decoded position in seconds; -1 for NULL */
 void tinyasr_file_free(tinyasr_file *f);

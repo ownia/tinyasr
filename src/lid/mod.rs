@@ -94,6 +94,57 @@ const VAD_MIN_SPEECH: usize = SAMPLE_RATE as usize / 4; // 250 ms
 const VAD_MIN_SILENCE: usize = SAMPLE_RATE as usize / 10; // 100 ms
 const VAD_PAD: usize = SAMPLE_RATE as usize / 5; // 200 ms
 
+#[derive(Default)]
+struct SpeechRanges {
+    pos: usize,
+    start: Option<usize>,
+    quiet: Option<usize>,
+    pending: Option<(usize, usize)>,
+}
+
+impl SpeechRanges {
+    fn push(&mut self, p: f32) -> Option<(usize, usize)> {
+        let at = self.pos;
+        self.pos += crate::vad::CHUNK;
+        match self.start {
+            None if p > VAD_ON => self.start = Some(at),
+            None => {}
+            Some(_) if p > VAD_OFF => self.quiet = None,
+            Some(s) => {
+                let q = *self.quiet.get_or_insert(at);
+                if self.pos - q >= VAD_MIN_SILENCE {
+                    self.keep(s, q);
+                    (self.start, self.quiet) = (None, None);
+                }
+            }
+        }
+        // Keep a range until no later speech can overlap its padding.
+        let earliest_next = self.start.unwrap_or(self.pos);
+        if self.pending.is_some_and(|(_, e)| earliest_next > e.saturating_add(2 * VAD_PAD)) {
+            self.take(self.pos)
+        } else {
+            None
+        }
+    }
+
+    fn keep(&mut self, start: usize, end: usize) {
+        if end - start >= VAD_MIN_SPEECH {
+            self.pending = Some((self.pending.map_or(start, |(s, _)| s), end));
+        }
+    }
+
+    fn take(&mut self, len: usize) -> Option<(usize, usize)> {
+        self.pending.take().map(|(s, e)| (s.saturating_sub(VAD_PAD), e.saturating_add(VAD_PAD).min(len)))
+    }
+
+    fn finish(&mut self, tail: usize) -> Option<(usize, usize)> {
+        if let Some(s) = self.start.take() {
+            self.keep(s, self.quiet.unwrap_or(self.pos));
+        }
+        self.take(self.pos + tail)
+    }
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -405,48 +456,19 @@ impl Model {
     }
 
     /// The stretches of speech in mono 16 kHz audio, as Silero VAD hears it (sample ranges, in order, apart; see
-    /// `VAD_ON` for how): music, noise and silence are not speech. None without `set_vad`. ~1.3 ms per second of
+    /// `SpeechRanges` for how): music, noise and silence are not speech. None without `set_vad`. ~1.3 ms per second of
     /// audio on a phone's big core, on the calling thread.
     pub fn speech_ranges(&self, audio: &[f32]) -> Option<Vec<(usize, usize)>> {
         let vad = self.vad.as_ref()?;
-        let chunk = crate::vad::CHUNK;
         let mut st = crate::VadState::new();
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let (mut start, mut quiet) = (None::<usize>, None::<usize>); // the stretch heard; where it went quiet
-        let mut end = 0;
-        for at in (0..audio.len() / chunk).map(|i| i * chunk) {
-            let p = vad.chunk(&mut st, &audio[at..at + chunk]);
-            end = at + chunk;
-            match start {
-                None if p > VAD_ON => (start, quiet) = (Some(at), None),
-                None => {}
-                Some(_) if p > VAD_OFF => quiet = None,
-                Some(s) => {
-                    let q = *quiet.get_or_insert(at);
-                    if at + chunk - q >= VAD_MIN_SILENCE {
-                        if q - s >= VAD_MIN_SPEECH {
-                            ranges.push((s, q));
-                        }
-                        (start, quiet) = (None, None);
-                    }
-                }
-            }
+        let mut scan = SpeechRanges::default();
+        let chunks = audio.chunks_exact(crate::vad::CHUNK);
+        let tail = chunks.remainder().len();
+        let mut out = Vec::new();
+        for pcm in chunks {
+            out.extend(scan.push(vad.chunk(&mut st, pcm)));
         }
-        if let Some(s) = start {
-            let e = quiet.unwrap_or(end);
-            if e - s >= VAD_MIN_SPEECH {
-                ranges.push((s, e));
-            }
-        }
-        // padded, and joined where the padding meets
-        let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (s, e) in ranges {
-            let (s, e) = (s.saturating_sub(VAD_PAD), (e + VAD_PAD).min(audio.len()));
-            match out.last_mut() {
-                Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                _ => out.push((s, e)),
-            }
-        }
+        out.extend(scan.finish(tail));
         Some(out)
     }
 
@@ -1096,6 +1118,28 @@ fn softmax(x: &mut [f32]) {
 #[cfg(test)]
 mod restrict_tests {
     use super::*;
+
+    #[test]
+    fn speech_ranges_join_short_pauses_and_flush_final_turn() {
+        let mut scan = SpeechRanges::default();
+        let mut ranges = Vec::new();
+        for (n, p) in [(8, 0.9), (12, 0.0), (10, 0.9), (18, 0.0), (8, 0.9)] {
+            for _ in 0..n {
+                ranges.extend(scan.push(p));
+            }
+        }
+        assert_eq!(ranges, [(0, 18560)]);
+        assert_eq!(scan.finish(17), Some((21376, 28689)));
+    }
+
+    #[test]
+    fn speech_ranges_ignore_short_sounds() {
+        let mut scan = SpeechRanges::default();
+        for p in [0.0, 0.9, 0.8, 0.7, 0.0, 0.0, 0.0, 0.0] {
+            assert_eq!(scan.push(p), None);
+        }
+        assert_eq!(scan.finish(0), None);
+    }
 
     #[test]
     fn kurdish_codes() {
